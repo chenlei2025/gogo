@@ -1,0 +1,49 @@
+name: Gogo
+options:
+  bundleIdPrefix: com.chenlei
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+targets:
+  Gogo:
+    type: application
+    platform: macOS
+    sources:
+      - path: Gogo/Shared
+      - path: Gogo/macOS
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.chenlei.gogo
+        INFOPLIST_FILE: Gogo/macOS/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: false
+        PRODUCT_NAME: Gogo
+    scheme:
+      testTargets: []
+  Gogo-iOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Gogo/Shared
+      - path: Gogo/iOS
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.chenlei.gogo.ios
+        INFOPLIST_FILE: Gogo/iOS/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_NAME: Gogo-iOS
+    scheme:
+      testTargets: []

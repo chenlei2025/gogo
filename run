@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# 一键编译并启动 Gogo（macOS）
+# 用法：
+#   ./run           # macOS App
+#   ./run ios       # 编译 iOS（模拟器，不自动安装）
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+PLATFORM="${1:-macos}"
+PROJ="$ROOT/macos/Gogo/Gogo.xcodeproj"
+DERIVED="$ROOT/.derivedData"
+
+echo "==> 准备 Xcode 工程"
+python3 "$ROOT/scripts/gen-xcodeproj.py"
+
+if [[ "$PLATFORM" == "ios" ]]; then
+  echo "==> 编译 iOS（iphonesimulator）"
+  cd "$ROOT/macos/Gogo"
+  xcodebuild \
+    -scheme Gogo-iOS \
+    -configuration Debug \
+    -derivedDataPath "$DERIVED" \
+    -destination 'generic/platform=iOS Simulator' \
+    CODE_SIGNING_ALLOWED=NO \
+    build \
+    -quiet
+  APP="$DERIVED/Build/Products/Debug-iphonesimulator/Gogo-iOS.app"
+  echo "已编译：$APP"
+  echo "在 Xcode 中选择 scheme「Gogo-iOS」+ 模拟器/真机 Run。"
+  exit 0
+fi
+
+echo "==> 编译 Go 扫描器"
+"$ROOT/scripts/build-scanner.sh"
+
+APP="$DERIVED/Build/Products/Debug/Gogo.app"
+BIN="$APP/Contents/MacOS/Gogo"
+
+echo "==> 编译并启动 macOS App"
+cd "$ROOT/macos/Gogo"
+xcodebuild \
+  -scheme Gogo \
+  -configuration Debug \
+  -derivedDataPath "$DERIVED" \
+  -destination 'platform=macOS' \
+  build \
+  -quiet
+
+if [[ ! -x "$BIN" ]]; then
+  echo "编译产物不存在：$BIN" >&2
+  exit 1
+fi
+
+pkill -x Gogo 2>/dev/null || true
+sleep 0.2
+
+if ! open -n "$APP" 2>/dev/null; then
+  echo "open 失败，改为直接启动二进制…"
+  "$BIN" >/dev/null 2>&1 &
+  disown || true
+fi
+
+echo "已启动：$APP"
+echo "扫描引擎：$ROOT/bin/gogo-scan"
+echo "缓存库：~/Library/Application Support/Gogo/cache.db"
+echo "iOS 骨架：./run ios"

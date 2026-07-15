@@ -1,0 +1,10 @@
+.DS_Store
+bin/
+*.app
+DerivedData/
+.derivedData/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+scanner/gogo-scan
+macos/Gogo/Gogo.xcodeproj/
