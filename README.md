@@ -1,6 +1,7 @@
-# Gogo — macOS / iOS 文件名搜索
+# Gogo — macOS / iOS 文件搜索。
+安装别人的太啰嗦，直接用AI生成了一个，不经常用，暂时够用。
 
-SwiftUI 多平台界面 + Go 扫描引擎（macOS），体验接近 [Everything](https://www.voidtools.com/)。
+SwiftUI 多平台界面 + Go 扫描引擎（macOS），最终目的是做一个windows的 [Everything](https://www.voidtools.com/)，现在还在初始阶段，bug好多，还有很多功能没实现。
 
 ## 一键运行
 
