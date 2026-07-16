@@ -43,3 +43,7 @@ gogo/
 ## 权限说明
 
 开发阶段 macOS 关闭了 Hardened Runtime / App Sandbox，便于扫任意用户目录。上架需沙盒 + 用户授权目录访问。
+
+License
+And of course:
+MIT: https://rem.mit-license.org
