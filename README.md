@@ -46,6 +46,4 @@ gogo/
 
 License
 And of course:
-
-
 MIT: https://rem.mit-license.org
