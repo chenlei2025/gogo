@@ -23,12 +23,15 @@ struct SwiftScanner: Scanning {
     /// Build a full in-memory index (used on iOS; also a macOS Swift-engine fallback).
     static func buildIndex(root: URL, maxDepth: Int) async throws -> (files: [FileEntry], elapsed: String) {
         let start = Date()
-        let files = try await Task.detached(priority: .userInitiated) {
+        let worker = Task.detached(priority: .userInitiated) {
             let raw = try walk(root: root, maxDepth: maxDepth)
-            return raw.sorted {
-                $0.path.localizedStandardCompare($1.path) == .orderedAscending
-            }
-        }.value
+            return try IndexSearch.sortIndex(raw)
+        }
+        let files = try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
         return (files, elapsed(since: start))
     }
 
@@ -38,6 +41,7 @@ struct SwiftScanner: Scanning {
     ]
 
     private static func walk(root: URL, maxDepth: Int) throws -> [FileEntry] {
+        try Task.checkCancellation()
         let depthLimit = maxDepth > 0 ? maxDepth : 32
         var out: [FileEntry] = []
         let fm = FileManager.default
@@ -48,6 +52,7 @@ struct SwiftScanner: Scanning {
         ) else { return [] }
 
         while let item = enumerator.nextObject() as? URL {
+            try Task.checkCancellation()
             let values = try item.resourceValues(forKeys: [
                 .isDirectoryKey, .isRegularFileKey, .fileSizeKey, .contentModificationDateKey,
             ])

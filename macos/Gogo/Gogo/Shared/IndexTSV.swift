@@ -4,18 +4,20 @@ import Foundation
 /// Line: path \t name \t ext \t is_dir \t size \t mod_time
 enum IndexTSV {
     static func load(from url: URL) throws -> [FileEntry] {
+        try Task.checkCancellation()
         let data = try Data(contentsOf: url, options: [.mappedIfSafe])
         guard !data.isEmpty else { return [] }
 
         var out: [FileEntry] = []
         out.reserveCapacity(min(data.count / 56, 1_000_000))
 
-        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             let end = base + raw.count
             var lineStart = base
 
             while lineStart < end {
+                if out.count % 256 == 0 { try Task.checkCancellation() }
                 var p = lineStart
                 while p < end && p.pointee != 10 { p += 1 } // \n
                 let lineEnd = p

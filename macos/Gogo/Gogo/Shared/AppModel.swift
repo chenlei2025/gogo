@@ -8,6 +8,7 @@ final class AppModel: ObservableObject {
     @Published var root: URL? {
         didSet {
             invalidateResultWork()
+            invalidateIndexWork()
             if let old = oldValue {
                 old.stopAccessingSecurityScopedResource()
             }
@@ -59,6 +60,10 @@ final class AppModel: ObservableObject {
     private var searchTask: Task<Void, Never>?
     private var searchWorker: Task<[FileEntry], Error>?
     private var sortWorker: Task<[FileEntry], Error>?
+    private var indexWorker: Task<(files: [FileEntry], elapsed: String, persist: Bool), Error>?
+    private var persistWorker: Task<Void, Error>?
+    private var loadingRootPath: String?
+    private var indexGeneration = 0
     private var scanGeneration = 0
     private var sortGeneration = 0
 
@@ -183,74 +188,108 @@ final class AppModel: ObservableObject {
             return
         }
         let path = root.path
+        if loadingRootPath == path, !forceRebuild { return }
 
-        if !forceRebuild, indexedRootPath == path, !memoryIndex.isEmpty {
+        if !forceRebuild, indexedRootPath == path {
             await runSearch()
             return
         }
 
-        if !forceRebuild {
-            if let count = try? store.indexCount(root: path), count > 0,
-               let loaded = try? store.loadIndex(root: path), !loaded.isEmpty {
-                memoryIndex = loaded.sorted {
-                    $0.path.localizedStandardCompare($1.path) == .orderedAscending
-                }
-                indexedRootPath = path
-                indexCount = memoryIndex.count
-                statusNote = "索引 \(memoryIndex.count)"
-                await runSearch()
-                return
-            }
-        }
-
+        invalidateIndexWork()
+        let generation = indexGeneration
+        loadingRootPath = path
         isIndexing = true
         isScanning = true
         errorMessage = nil
         statusNote = "正在建立索引…"
         defer {
-            isIndexing = false
-            isScanning = false
+            if generation == indexGeneration {
+                indexWorker = nil
+                loadingRootPath = nil
+                isIndexing = false
+                isScanning = false
+            }
         }
 
-        do {
+        let store = store
+        let depth = maxDepth
+        #if os(macOS)
+        let useSwift = useSwiftEngine
+        let go = goScanner
+        #endif
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            if !forceRebuild, try store.indexCount(root: path) > 0 {
+                let loaded = try store.loadIndex(root: path)
+                if !loaded.isEmpty {
+                    return (files: try IndexSearch.sortIndex(loaded), elapsed: "", persist: false)
+                }
+            }
             #if os(macOS)
-            if !useSwiftEngine {
+            if !useSwift {
                 let tmp = FileManager.default.temporaryDirectory
                     .appendingPathComponent("gogo-index-\(UUID().uuidString).tsv")
-                let built = try await goScanner.buildIndex(
+                defer {
+                    if FileManager.default.fileExists(atPath: tmp.path) {
+                        do { try FileManager.default.removeItem(at: tmp) }
+                        catch { NSLog("Index temporary file cleanup failed: %@", error.localizedDescription) }
+                    }
+                }
+                try Task.checkCancellation()
+                let built = try await go.buildIndex(
                     root: root,
-                    maxDepth: maxDepth,
+                    maxDepth: depth,
                     outPath: tmp.path
                 )
+                try Task.checkCancellation()
                 let loaded = try IndexTSV.load(from: tmp)
-                try? FileManager.default.removeItem(at: tmp)
-                applyIndex(loaded, path: path, elapsed: built.elapsed)
-                await runSearch()
-                return
+                return (files: try IndexSearch.sortIndex(loaded), elapsed: built.elapsed, persist: true)
             }
             #endif
 
-            let built = try await SwiftScanner.buildIndex(root: root, maxDepth: maxDepth)
-            applyIndex(built.files, path: path, elapsed: built.elapsed)
+            let built = try await SwiftScanner.buildIndex(root: root, maxDepth: depth)
+            return (files: built.files, elapsed: built.elapsed, persist: true)
+        }
+        indexWorker = worker
+        do {
+            let built = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard generation == indexGeneration, !Task.isCancelled else { return }
+            memoryIndex = built.files
+            indexedRootPath = path
+            indexCount = built.files.count
+            statusNote = built.elapsed.isEmpty ? "索引 \(indexCount)" : "索引 \(indexCount) · \(built.elapsed)"
+            if built.persist {
+                persistIndex(built.files, path: path, elapsed: built.elapsed, generation: generation)
+            }
             await runSearch()
+        } catch is CancellationError {
+            // A newer index request owns the state.
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == indexGeneration { errorMessage = error.localizedDescription }
         }
     }
 
-    private func applyIndex(_ loaded: [FileEntry], path: String, elapsed: String) {
-        // Stable order so empty-query browsing is reproducible across rebuilds.
-        let sorted = loaded.sorted {
-            $0.path.localizedStandardCompare($1.path) == .orderedAscending
-        }
-        memoryIndex = sorted
-        indexedRootPath = path
-        indexCount = sorted.count
-        statusNote = "索引 \(sorted.count) · \(elapsed)"
-        let snapshot = sorted
+    private func persistIndex(_ files: [FileEntry], path: String, elapsed: String, generation: Int) {
         let store = store
-        Task.detached(priority: .utility) {
-            try? store.replaceIndex(root: path, files: snapshot, elapsed: elapsed)
+        let worker = Task.detached(priority: .utility) {
+            try store.replaceIndex(root: path, files: files, elapsed: elapsed)
+        }
+        persistWorker = worker
+        Task { [weak self] in
+            do {
+                try await worker.value
+            } catch is CancellationError {
+                // Cancelled persistence rolls back its transaction.
+            } catch {
+                if let self, generation == self.indexGeneration {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+            if let self, generation == self.indexGeneration { self.persistWorker = nil }
         }
     }
 
@@ -335,6 +374,7 @@ final class AppModel: ObservableObject {
     func clearCache() {
         searchTask?.cancel()
         invalidateResultWork()
+        invalidateIndexWork()
         do {
             try store.clearAll()
             history = []
@@ -382,6 +422,17 @@ final class AppModel: ObservableObject {
         sortWorker?.cancel()
         sortWorker = nil
         isSorting = false
+    }
+
+    private func invalidateIndexWork() {
+        indexGeneration += 1
+        indexWorker?.cancel()
+        indexWorker = nil
+        persistWorker?.cancel()
+        persistWorker = nil
+        loadingRootPath = nil
+        isIndexing = false
+        isScanning = false
     }
 
     private func refreshDisplayedFiles() {

@@ -19,8 +19,8 @@ if [[ "${1:-}" != "--benchmark" ]]; then
 fi
 xcrun swiftc "${flags[@]}" \
     "${sources[@]}" tests/SearchChecks.swift -o "$tmp/search-checks"
-if [[ "${1:-}" == "--benchmark" ]]; then
-    /usr/bin/time -l "$tmp/search-checks" --benchmark
+if [[ "${1:-}" == "--benchmark" || "${1:-}" == "--index-benchmark" || "${1:-}" == "--scanner-benchmark" ]]; then
+    /usr/bin/time -l "$tmp/search-checks" "$1"
 else
     "$tmp/search-checks"
 fi

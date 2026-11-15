@@ -75,6 +75,16 @@ struct SearchChecks {
             }
             return
         }
+        #if APP_MODEL_CHECKS
+        if CommandLine.arguments.contains("--index-benchmark") {
+            try await checkAppModel()
+            return
+        }
+        if CommandLine.arguments.contains("--scanner-benchmark") {
+            try await checkSwiftIndex(fileCount: 10_000)
+            return
+        }
+        #endif
 
         let files = fixture(1200) + [
             entry("TXT", isDir: true), entry("txt"), entry("mytxt"),
@@ -156,10 +166,34 @@ struct SearchChecks {
         print("PASS: search ranking, stable ties, caps, Unicode, exclusions, size thresholds, sorting and cancellation")
         #if APP_MODEL_CHECKS
         try await checkAppModel()
+        try await checkSwiftIndex(fileCount: 120)
         #endif
     }
 
     #if APP_MODEL_CHECKS
+    static func checkSwiftIndex(fileCount: Int) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            do { try FileManager.default.removeItem(at: directory) }
+            catch { fatalError("Scanner fixture cleanup failed: \(error)") }
+        }
+        let data = Data("fixture".utf8)
+        for i in 0..<fileCount {
+            try autoreleasepool {
+                try data.write(to: directory.appendingPathComponent("Report\(i).txt"))
+            }
+        }
+        let start = Date()
+        let built = try await SwiftScanner.buildIndex(root: directory, maxDepth: 2)
+        precondition(built.files.count == fileCount)
+        precondition(built.files.allSatisfy { $0.size == data.count && $0.ext == ".txt" && !$0.isDir && $0.modTime > 0 })
+        precondition(built.files == built.files.sorted {
+            $0.path.localizedStandardCompare($1.path) == .orderedAscending
+        })
+        print("Swift index \(fileCount) files: \(Int(Date().timeIntervalSince(start) * 1000))ms")
+    }
+
     @MainActor
     static func waitFor(_ message: String, until condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(10)
@@ -183,10 +217,22 @@ struct SearchChecks {
             catch { fatalError("Test cleanup failed: \(error)") }
         }
         let store = try ResultStore(databaseURL: directory.appendingPathComponent("test.db"))
-        let files = fixture(20_000)
+        let benchmarking = CommandLine.arguments.contains("--index-benchmark")
+        let files = fixture(benchmarking ? 100_000 : 20_000)
         try store.replaceIndex(root: directory.path, files: files, elapsed: "fixture")
+        let start = Date()
+        var lastTick = start
+        var longestStall: TimeInterval = 0
         let model = AppModel(store: store, initialRoot: directory)
-        try await waitFor("Initial cached results did not load") { model.displayedFiles.count == files.count }
+        try await waitFor("Initial cached results did not load") {
+            let now = Date()
+            longestStall = max(longestStall, now.timeIntervalSince(lastTick))
+            lastTick = now
+            return model.displayedFiles.count == files.count
+        }
+        print("Cached \(files.count) rows: \(Int(Date().timeIntervalSince(start) * 1000))ms; main-actor stall: \(Int(longestStall * 1000))ms")
+        precondition(longestStall < 0.1, "Index loading must not block the main actor for 100ms")
+        if benchmarking { return }
         model.toggleSort(.path)
         precondition(model.isSorting, "Large sorts must not run inline on the main actor")
         model.query = "Report19999"

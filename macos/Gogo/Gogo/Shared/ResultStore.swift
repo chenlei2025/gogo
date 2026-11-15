@@ -260,6 +260,7 @@ final class ResultStore: @unchecked Sendable {
     func loadIndex(root: String) throws -> [FileEntry] {
         lock.lock()
         defer { lock.unlock() }
+        try Task.checkCancellation()
 
         let sql = """
         SELECT path, name, ext, size, mod_time, is_dir
@@ -274,7 +275,9 @@ final class ResultStore: @unchecked Sendable {
 
         var out: [FileEntry] = []
         out.reserveCapacity(4096)
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var step = sqlite3_step(stmt)
+        while step == SQLITE_ROW {
+            if out.count % 256 == 0 { try Task.checkCancellation() }
             let path = columnText(stmt, 0)
             let name = columnText(stmt, 1)
             let ext = columnText(stmt, 2)
@@ -285,7 +288,9 @@ final class ResultStore: @unchecked Sendable {
                 path: path, name: name, ext: ext, size: size, modTime: mod,
                 isDir: isDir, category: nil, hash: nil, score: nil, match: nil
             ))
+            step = sqlite3_step(stmt)
         }
+        guard step == SQLITE_DONE else { throw StoreError.stepFailed(lastError()) }
         return out
     }
 
@@ -395,6 +400,7 @@ final class ResultStore: @unchecked Sendable {
     func replaceIndex(root: String, files: [FileEntry], elapsed: String) throws {
         lock.lock()
         defer { lock.unlock() }
+        try Task.checkCancellation()
 
         try exec("PRAGMA synchronous=OFF;")
         try exec("BEGIN IMMEDIATE;")
@@ -419,7 +425,8 @@ final class ResultStore: @unchecked Sendable {
             }
             defer { sqlite3_finalize(ins) }
 
-            for f in files {
+            for (offset, f) in files.enumerated() {
+                if offset % 256 == 0 { try Task.checkCancellation() }
                 sqlite3_reset(ins)
                 sqlite3_clear_bindings(ins)
                 bindText(ins, 1, root)
@@ -453,6 +460,7 @@ final class ResultStore: @unchecked Sendable {
                 throw StoreError.stepFailed(lastError())
             }
 
+            try Task.checkCancellation()
             try exec("COMMIT;")
             try exec("PRAGMA synchronous=NORMAL;")
             try exec("PRAGMA wal_checkpoint(PASSIVE);")

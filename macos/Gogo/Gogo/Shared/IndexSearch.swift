@@ -111,6 +111,14 @@ enum IndexSearch {
         let match: String
     }
 
+    static func sortIndex(_ files: [FileEntry]) throws -> [FileEntry] {
+        var result = files
+        try cancellableSort(&result) {
+            $0.path.localizedStandardCompare($1.path) == .orderedAscending
+        }
+        return result
+    }
+
     static func sortFiles(_ files: [FileEntry], by sort: ResultSort, ascending: Bool) throws -> [FileEntry] {
         var result = files
         try cancellableSort(&result) { a, b in
