@@ -7,6 +7,7 @@ import AppKit
 final class AppModel: ObservableObject {
     @Published var root: URL? {
         didSet {
+            invalidateResultWork()
             if let old = oldValue {
                 old.stopAccessingSecurityScopedResource()
             }
@@ -37,6 +38,9 @@ final class AppModel: ObservableObject {
     @Published var sort: ResultSort = .name
     @Published var sortAscending = true
     @Published var indexCount = 0
+    /// Sorted rows ready for the table (updated off the main thread).
+    @Published private(set) var displayedFiles: [FileEntry] = []
+    @Published private(set) var isSorting = false
     @Published var filter: SearchFilter = SearchFilter.load() {
         didSet {
             filter.save()
@@ -51,15 +55,19 @@ final class AppModel: ObservableObject {
     private var goScanner = GoScanner()
     #endif
     private let swiftScanner = SwiftScanner()
-    private let store = ResultStore.shared
+    private let store: ResultStore
     private var searchTask: Task<Void, Never>?
+    private var searchWorker: Task<[FileEntry], Error>?
+    private var sortWorker: Task<[FileEntry], Error>?
     private var scanGeneration = 0
+    private var sortGeneration = 0
 
     private var memoryIndex: [FileEntry] = []
     private var indexedRootPath: String?
 
     private let maxDepth = 20
-    private let resultLimit = 1000
+    /// Cap for keyword search results. Empty query shows the full filtered index.
+    private let resultLimit = 2000
     private var suppressLive = false
 
     var scanner: any Scanning {
@@ -86,11 +94,6 @@ final class AppModel: ObservableObject {
         root?.path ?? "未选择"
     }
 
-    var displayedFiles: [FileEntry] {
-        guard let files = result?.flatFiles else { return [] }
-        return sortFiles(files)
-    }
-
     var databasePath: String {
         store.databaseURL.path
     }
@@ -99,11 +102,13 @@ final class AppModel: ObservableObject {
         indexedRootPath == root?.path && !memoryIndex.isEmpty
     }
 
-    init() {
+    init(store: ResultStore = .shared, initialRoot: URL? = PlatformSupport.defaultRoot) {
+        self.store = store
         refreshHistory()
         suppressLive = true
-        root = PlatformSupport.defaultRoot
+        root = initialRoot
         suppressLive = false
+        // Prefer existing SQLite index; rebuild only when missing.
         if root != nil {
             Task { await ensureIndexAndSearch(forceRebuild: false) }
         }
@@ -136,12 +141,15 @@ final class AppModel: ObservableObject {
             sortAscending.toggle()
         } else {
             sort = column
+            // Size defaults to largest first.
             sortAscending = column != .size
         }
+        refreshDisplayedFiles()
     }
 
     func scheduleLiveSearch(force: Bool = false) {
         searchTask?.cancel()
+        invalidateResultWork()
         let delay: UInt64 = force ? 20_000_000 : 50_000_000
         searchTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delay)
@@ -152,6 +160,7 @@ final class AppModel: ObservableObject {
 
     func runScanNow(forceRefresh: Bool = false) {
         searchTask?.cancel()
+        invalidateResultWork()
         Task {
             if forceRefresh {
                 await ensureIndexAndSearch(forceRebuild: true)
@@ -159,6 +168,13 @@ final class AppModel: ObservableObject {
                 await runSearch()
             }
         }
+    }
+
+    /// Manual force rebuild of the file index for the current root.
+    func forceRebuildIndex() {
+        searchTask?.cancel()
+        invalidateResultWork()
+        Task { await ensureIndexAndSearch(forceRebuild: true) }
     }
 
     func ensureIndexAndSearch(forceRebuild: Bool) async {
@@ -176,10 +192,12 @@ final class AppModel: ObservableObject {
         if !forceRebuild {
             if let count = try? store.indexCount(root: path), count > 0,
                let loaded = try? store.loadIndex(root: path), !loaded.isEmpty {
-                memoryIndex = loaded
+                memoryIndex = loaded.sorted {
+                    $0.path.localizedStandardCompare($1.path) == .orderedAscending
+                }
                 indexedRootPath = path
-                indexCount = loaded.count
-                statusNote = "索引 \(loaded.count)"
+                indexCount = memoryIndex.count
+                statusNote = "索引 \(memoryIndex.count)"
                 await runSearch()
                 return
             }
@@ -221,19 +239,24 @@ final class AppModel: ObservableObject {
     }
 
     private func applyIndex(_ loaded: [FileEntry], path: String, elapsed: String) {
-        memoryIndex = loaded
+        // Stable order so empty-query browsing is reproducible across rebuilds.
+        let sorted = loaded.sorted {
+            $0.path.localizedStandardCompare($1.path) == .orderedAscending
+        }
+        memoryIndex = sorted
         indexedRootPath = path
-        indexCount = loaded.count
-        statusNote = "索引 \(loaded.count) · \(elapsed)"
-        let snapshot = loaded
+        indexCount = sorted.count
+        statusNote = "索引 \(sorted.count) · \(elapsed)"
+        let snapshot = sorted
+        let store = store
         Task.detached(priority: .utility) {
-            try? ResultStore.shared.replaceIndex(root: path, files: snapshot, elapsed: elapsed)
+            try? store.replaceIndex(root: path, files: snapshot, elapsed: elapsed)
         }
     }
 
     func runSearch() async {
         guard let root else { return }
-        scanGeneration += 1
+        invalidateResultWork()
         let gen = scanGeneration
 
         if !(hasIndex || indexedRootPath == root.path) {
@@ -243,25 +266,46 @@ final class AppModel: ObservableObject {
 
         let start = Date()
         let q = ResultStore.normalizeKeyword(query)
-        let matched = IndexSearch.filter(
-            index: memoryIndex,
-            query: q,
-            limit: resultLimit,
-            exclusions: filter
-        )
-        let ms = Int(Date().timeIntervalSince(start) * 1000)
-        guard gen == scanGeneration else { return }
-        result = ScanResult(
-            mode: "name",
-            root: root.path,
-            count: matched.count,
-            elapsed: "\(max(ms, 0))ms",
-            files: matched,
-            groups: nil,
-            error: nil,
-            fromCache: false
-        )
-        statusNote = "索引 \(memoryIndex.count)"
+        // Empty query → full index (stable order). Keyword search keeps a result cap.
+        let limit = q.isEmpty ? 0 : resultLimit
+        let index = memoryIndex
+        let exclusions = filter
+        let worker = Task.detached(priority: .userInitiated) {
+            try IndexSearch.filter(index: index, query: q, limit: limit, exclusions: exclusions)
+        }
+        searchWorker = worker
+        defer {
+            if gen == scanGeneration { searchWorker = nil }
+        }
+        do {
+            let matched = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard gen == scanGeneration, !Task.isCancelled else { return }
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            result = ScanResult(
+                mode: "name",
+                root: root.path,
+                count: matched.count,
+                elapsed: "\(max(ms, 0))ms",
+                files: matched,
+                groups: nil,
+                error: nil,
+                fromCache: false
+            )
+            if matched.count < memoryIndex.count {
+                statusNote = "显示 \(matched.count) / 索引 \(memoryIndex.count)"
+            } else {
+                statusNote = "索引 \(memoryIndex.count)"
+            }
+            refreshDisplayedFiles()
+        } catch is CancellationError {
+            // A newer query owns the result now.
+        } catch {
+            if gen == scanGeneration { errorMessage = error.localizedDescription }
+        }
     }
 
     func openCached(_ item: CachedScan) {
@@ -289,6 +333,8 @@ final class AppModel: ObservableObject {
     }
 
     func clearCache() {
+        searchTask?.cancel()
+        invalidateResultWork()
         do {
             try store.clearAll()
             history = []
@@ -296,6 +342,7 @@ final class AppModel: ObservableObject {
             indexedRootPath = nil
             indexCount = 0
             result = nil
+            displayedFiles = []
             errorMessage = nil
             statusNote = "数据库已清空"
         } catch {
@@ -327,29 +374,56 @@ final class AppModel: ObservableObject {
         PlatformSupport.revealDatabase(at: store.databaseURL)
     }
 
-    private func sortFiles(_ files: [FileEntry]) -> [FileEntry] {
-        let asc = sortAscending
-        return files.sorted { a, b in
-            let cmp: ComparisonResult
-            switch sort {
-            case .name:
-                cmp = a.name.localizedStandardCompare(b.name)
-            case .path:
-                cmp = a.parentPath.localizedStandardCompare(b.parentPath)
-            case .size:
-                if a.size == b.size {
-                    cmp = a.name.localizedStandardCompare(b.name)
-                } else {
-                    cmp = a.size < b.size ? .orderedAscending : .orderedDescending
-                }
-            case .date:
-                if a.modTime == b.modTime {
-                    cmp = a.name.localizedStandardCompare(b.name)
-                } else {
-                    cmp = a.modTime < b.modTime ? .orderedAscending : .orderedDescending
-                }
+    private func invalidateResultWork() {
+        scanGeneration += 1
+        sortGeneration += 1
+        searchWorker?.cancel()
+        searchWorker = nil
+        sortWorker?.cancel()
+        sortWorker = nil
+        isSorting = false
+    }
+
+    private func refreshDisplayedFiles() {
+        sortGeneration += 1
+        sortWorker?.cancel()
+        sortWorker = nil
+        guard let files = result?.flatFiles else {
+            displayedFiles = []
+            isSorting = false
+            return
+        }
+
+        if files.count < 2 {
+            displayedFiles = files
+            isSorting = false
+            return
+        }
+
+        let gen = sortGeneration
+        let column = sort
+        let ascending = sortAscending
+        isSorting = true
+
+        let worker = Task.detached(priority: .userInitiated) {
+            try IndexSearch.sortFiles(files, by: column, ascending: ascending)
+        }
+        sortWorker = worker
+        Task { [weak self] in
+            do {
+                let sorted = try await worker.value
+                guard let self, gen == self.sortGeneration else { return }
+                self.displayedFiles = sorted
+                self.isSorting = false
+                self.sortWorker = nil
+            } catch is CancellationError {
+                // Superseded sorts must not publish stale rows.
+            } catch {
+                guard let self, gen == self.sortGeneration else { return }
+                self.errorMessage = error.localizedDescription
+                self.isSorting = false
+                self.sortWorker = nil
             }
-            return asc ? cmp == .orderedAscending : cmp == .orderedDescending
         }
     }
 

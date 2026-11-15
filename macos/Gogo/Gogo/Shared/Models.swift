@@ -141,24 +141,39 @@ struct SearchFilter: Equatable, Codable {
     var excludedKinds: Set<FileKind> = []
     /// Normalized extensions like ".png", ".swift".
     var excludedExtensions: Set<String> = []
+    /// Only keep files larger than this threshold (0 = off).
+    var largeFileThreshold: LargeFileThreshold = .off
 
     static let `default` = SearchFilter()
 
     var isActive: Bool {
-        excludeFolders || excludeFiles || !excludedKinds.isEmpty || !excludedExtensions.isEmpty
+        excludeFolders || excludeFiles || !excludedKinds.isEmpty
+            || !excludedExtensions.isEmpty || largeFileThreshold != .off
     }
 
     var summary: String {
         var parts: [String] = []
-        if excludeFolders { parts.append("文件夹") }
-        if excludeFiles { parts.append("文件") }
-        parts.append(contentsOf: excludedKinds.sorted { $0.title < $1.title }.map(\.title))
-        parts.append(contentsOf: excludedExtensions.sorted())
-        guard !parts.isEmpty else { return "" }
-        return "排除 " + parts.joined(separator: "、")
+        if largeFileThreshold != .off {
+            parts.append("大文件\(largeFileThreshold.title)")
+        }
+        if excludeFolders { parts.append("排除文件夹") }
+        if excludeFiles { parts.append("排除文件") }
+        let kinds = excludedKinds.sorted { $0.title < $1.title }.map(\.title)
+        if !kinds.isEmpty {
+            parts.append("排除" + kinds.joined(separator: "、"))
+        }
+        if !excludedExtensions.isEmpty {
+            parts.append("排除" + excludedExtensions.sorted().joined(separator: "、"))
+        }
+        return parts.joined(separator: " · ")
     }
 
     func allows(_ entry: FileEntry) -> Bool {
+        if largeFileThreshold != .off {
+            // Large-file mode: folders out; only files above threshold.
+            if entry.isDir { return false }
+            if entry.size <= largeFileThreshold.bytes { return false }
+        }
         if entry.isDir {
             return !excludeFolders
         }
@@ -202,5 +217,40 @@ struct SearchFilter: Equatable, Codable {
     func save() {
         guard let data = try? JSONEncoder().encode(self) else { return }
         UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+    }
+}
+
+/// Configurable minimum size for “大文件搜索”.
+enum LargeFileThreshold: Int, CaseIterable, Identifiable, Codable, Hashable {
+    case off = 0
+    case over50M = 50
+    case over100M = 100
+    case over200M = 200
+    case over300M = 300
+    case over400M = 400
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .over50M: return ">50M"
+        case .over100M: return ">100M"
+        case .over200M: return ">200M"
+        case .over300M: return ">300M"
+        case .over400M: return ">400M"
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .off: return "关闭"
+        default: return title
+        }
+    }
+
+    /// Bytes threshold; files must be strictly larger (`>`).
+    var bytes: Int64 {
+        Int64(rawValue) * 1024 * 1024
     }
 }

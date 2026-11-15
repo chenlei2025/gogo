@@ -7,17 +7,25 @@ enum IndexSearch {
         query: String,
         limit: Int,
         exclusions: SearchFilter = .default
-    ) -> [FileEntry] {
+    ) throws -> [FileEntry] {
+        try Task.checkCancellation()
         let raw = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let q = raw.lowercased()
-        let cap = limit > 0 ? limit : 1000
+        // limit <= 0 means no cap (show full filtered index).
+        let unlimited = limit <= 0
+        let cap = unlimited ? Int.max : limit
 
         if q.isEmpty {
+            if exclusions.isActive == false, unlimited {
+                return index
+            }
             var out: [FileEntry] = []
-            out.reserveCapacity(min(index.count, cap))
-            for f in index where exclusions.allows(f) {
+            out.reserveCapacity(min(index.count, unlimited ? index.count : cap))
+            for (offset, f) in index.enumerated() {
+                if offset % 256 == 0 { try Task.checkCancellation() }
+                guard exclusions.allows(f) else { continue }
                 out.append(f)
-                if out.count >= cap { break }
+                if !unlimited, out.count >= cap { break }
             }
             return out
         }
@@ -25,10 +33,17 @@ enum IndexSearch {
         let extQ = normalizeExt(q)
         let extOnly = raw.hasPrefix(".") || raw.hasPrefix("*.")
 
-        var matched: [FileEntry] = []
-        matched.reserveCapacity(min(512, cap))
+        var matched: [Candidate] = []
+        matched.reserveCapacity(min(index.count, unlimited ? 512 : cap))
 
-        for f in index {
+        func precedes(_ a: Candidate, _ b: Candidate) -> Bool {
+            if a.score != b.score { return a.score > b.score }
+            let order = index[a.offset].path.localizedStandardCompare(index[b.offset].path)
+            return order == .orderedSame ? a.offset < b.offset : order == .orderedAscending
+        }
+
+        for (offset, f) in index.enumerated() {
+            if offset % 256 == 0 { try Task.checkCancellation() }
             guard exclusions.allows(f) else { continue }
 
             var best: Double = 0
@@ -39,45 +54,98 @@ enum IndexSearch {
                 kind = "ext"
             }
 
-            if extOnly {
-                if best > 0 {
-                    matched.append(annotated(f, score: best, match: kind))
+            if !extOnly {
+                let nameLower = f.name.lowercased()
+                var nameScore: Double = 0
+                if nameLower == q {
+                    nameScore = 100
+                } else if nameLower.hasPrefix(q) {
+                    nameScore = 90
+                } else if nameLower.contains(q) {
+                    nameScore = 70
                 }
-                continue
+
+                if nameScore > best {
+                    best = nameScore
+                    kind = f.isDir ? "folder" : "name"
+                }
             }
 
-            let nameLower = f.name.lowercased()
-            var nameScore: Double = 0
-            if nameLower == q {
-                nameScore = 100
-            } else if nameLower.hasPrefix(q) {
-                nameScore = 90
-            } else if nameLower.contains(q) {
-                nameScore = 70
-            }
+            guard best > 0 else { continue }
+            let candidate = Candidate(offset: offset, score: best, match: kind)
 
-            if nameScore > best {
-                best = nameScore
-                kind = f.isDir ? "folder" : "name"
-            }
-
-            if let ext = extQ, !f.isDir, f.ext == ext, best < 96 {
-                best = 96
-                kind = "ext"
-            }
-
-            if best > 0 {
-                matched.append(annotated(f, score: best, match: kind))
+            if unlimited {
+                matched.append(candidate)
+            } else if matched.count < cap {
+                matched.append(candidate)
+                // Worst candidate at the root; retain at most `cap` candidates.
+                var child = matched.count - 1
+                while child > 0 {
+                    let parent = (child - 1) / 2
+                    guard precedes(matched[parent], matched[child]) else { break }
+                    matched.swapAt(parent, child)
+                    child = parent
+                }
+            } else if precedes(candidate, matched[0]) {
+                matched[0] = candidate
+                var parent = 0
+                while parent * 2 + 1 < matched.count {
+                    var child = parent * 2 + 1
+                    if child + 1 < matched.count, precedes(matched[child], matched[child + 1]) {
+                        child += 1
+                    }
+                    guard precedes(matched[parent], matched[child]) else { break }
+                    matched.swapAt(parent, child)
+                    parent = child
+                }
             }
         }
 
-        matched.sort {
-            if ($0.score ?? 0) != ($1.score ?? 0) {
-                return ($0.score ?? 0) > ($1.score ?? 0)
+        try cancellableSort(&matched, by: precedes)
+        return matched.map { annotated(index[$0.offset], score: $0.score, match: $0.match) }
+    }
+
+    private struct Candidate {
+        let offset: Int
+        let score: Double
+        let match: String
+    }
+
+    static func sortFiles(_ files: [FileEntry], by sort: ResultSort, ascending: Bool) throws -> [FileEntry] {
+        var result = files
+        try cancellableSort(&result) { a, b in
+            switch sort {
+            case .size:
+                if a.size != b.size { return ascending ? a.size < b.size : a.size > b.size }
+                return a.path < b.path
+            case .date:
+                if a.modTime != b.modTime { return ascending ? a.modTime < b.modTime : a.modTime > b.modTime }
+                return a.path < b.path
+            case .name:
+                let cmp = a.name.compare(b.name, options: [.caseInsensitive, .numeric])
+                if cmp != .orderedSame {
+                    return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+                }
+                return a.path < b.path
+            case .path:
+                let ap = a.parentPath
+                let bp = b.parentPath
+                if ap != bp { return ascending ? ap < bp : ap > bp }
+                return a.name < b.name
             }
-            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
-        return Array(matched.prefix(cap))
+        return result
+    }
+
+    private static func cancellableSort<T>(_ values: inout [T], by precedes: (T, T) -> Bool) throws {
+        try Task.checkCancellation()
+        var comparisons = 0
+        try values.sort {
+            comparisons += 1
+            if comparisons % 1024 == 0 { try Task.checkCancellation() }
+            return precedes($0, $1)
+        }
+        try Task.checkCancellation()
     }
 
     private static func annotated(_ f: FileEntry, score: Double, match: String) -> FileEntry {

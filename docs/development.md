@@ -57,6 +57,17 @@ xcodebuild -scheme Gogo-iOS -configuration Debug \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
+## 搜索回归与性能检查
+
+```bash
+bash scripts/check-search.sh
+bash scripts/check-search.sh --benchmark
+```
+
+第一条使用临时 SQLite 数据库验证排名、Unicode、结果上限、排除条件、大文件阈值、四列排序、取消任务和快速切换查询/排序后的结果一致性，不访问用户的索引数据库。使用 `xcrun swiftc`，确保编译器与 Xcode SDK 匹配。
+
+第二条以 Release 优化编译，在固定乱序的 10 万条合成记录上测搜索耗时、CPU 时间和进程峰值内存；广泛匹配的本机检查预算为 400ms。该预算不是跨设备 SLA，基准不包含索引建立、表格渲染或 GPU 开销；低端 iPhone/iPad 仍需真机 Instruments 测量。
+
 ## 调试建议
 
 1. **索引慢 / 结果缺文件**：看 walk 排除列表（`scanner/internal/walk`、SwiftScanner 的 exclude）；`.app` 只作为单项、不递归内部。

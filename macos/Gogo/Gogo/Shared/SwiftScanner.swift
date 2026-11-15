@@ -24,7 +24,10 @@ struct SwiftScanner: Scanning {
     static func buildIndex(root: URL, maxDepth: Int) async throws -> (files: [FileEntry], elapsed: String) {
         let start = Date()
         let files = try await Task.detached(priority: .userInitiated) {
-            try walk(root: root, maxDepth: maxDepth)
+            let raw = try walk(root: root, maxDepth: maxDepth)
+            return raw.sorted {
+                $0.path.localizedStandardCompare($1.path) == .orderedAscending
+            }
         }.value
         return (files, elapsed(since: start))
     }

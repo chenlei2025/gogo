@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
@@ -279,6 +280,12 @@ func WalkMatch(root string, opt Options, matcher Matcher) ([]types.FileEntry, er
 	out := make([]types.FileEntry, 0, total)
 	for _, s := range shards {
 		out = append(out, s...)
+	}
+	// Concurrent walk yields non-deterministic order; stabilize for reproducible UI.
+	if matcher == nil {
+		sort.Slice(out, func(i, j int) bool {
+			return out[i].Path < out[j].Path
+		})
 	}
 	return out, nil
 }

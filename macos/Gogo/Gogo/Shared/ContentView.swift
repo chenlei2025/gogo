@@ -140,13 +140,21 @@ struct ContentView: View {
             )
 
             Button {
-                model.runScanNow(forceRefresh: true)
+                model.forceRebuildIndex()
             } label: {
-                Image(systemName: "arrow.clockwise")
+                HStack(spacing: 4) {
+                    if model.isIndexing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                    Text(model.isIndexing ? "正在建索引…" : "强制建立索引")
+                }
             }
             .buttonStyle(.borderless)
-            .help("重建索引")
-            .disabled(model.isIndexing)
+            .help("重新扫描当前目录并建立索引")
+            .disabled(model.isIndexing || model.root == nil)
 
             filterMenu
 
@@ -184,6 +192,23 @@ struct ContentView: View {
         Menu {
             Toggle("排除文件夹", isOn: $model.filter.excludeFolders)
             Toggle("排除文件", isOn: $model.filter.excludeFiles)
+            Divider()
+            Text("大文件搜索")
+            ForEach(LargeFileThreshold.allCases) { threshold in
+                Button {
+                    var next = model.filter
+                    next.largeFileThreshold = threshold
+                    model.filter = next
+                } label: {
+                    HStack {
+                        Text(threshold == .off ? "关闭" : threshold.title)
+                        if model.filter.largeFileThreshold == threshold {
+                            Spacer()
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
             Divider()
             Text("排除类型")
             ForEach(FileKind.allCases) { kind in
@@ -229,7 +254,7 @@ struct ContentView: View {
                 .foregroundStyle(model.filter.isActive ? Color.accentColor : .primary)
         }
         .menuStyle(.borderlessButton)
-        .help(model.filter.isActive ? model.filter.summary : "过滤：排除文件夹、类型或自定义后缀")
+        .help(model.filter.isActive ? model.filter.summary : "过滤：排除、大文件或自定义后缀")
         .frame(width: 28)
     }
 
@@ -369,7 +394,7 @@ struct ContentView: View {
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(files.enumerated()), id: \.element.id) { index, file in
+                        ForEach(files.indices.lazy.map { (offset: $0, element: files[$0]) }, id: \.element.id) { index, file in
                             EverythingRow(
                                 file: file,
                                 dateText: dateText(file),
@@ -438,10 +463,18 @@ struct ContentView: View {
             } else if model.isIndexing {
                 Text("正在建立索引…")
                     .foregroundStyle(.orange)
+            } else if model.isSorting {
+                Text("正在排序…")
+                    .foregroundStyle(.orange)
             } else {
                 let n = model.displayedFiles.count
-                Text(n == 0 ? "0 个对象" : "\(n) 个对象")
-                    .monospacedDigit()
+                if model.indexCount > 0, n < model.indexCount {
+                    Text("显示 \(n) / 索引 \(model.indexCount)")
+                        .monospacedDigit()
+                } else {
+                    Text(n == 0 ? "0 个对象" : "\(n) 个对象")
+                        .monospacedDigit()
+                }
                 if model.filter.isActive {
                     Text(model.filter.summary)
                         .foregroundStyle(.orange)
