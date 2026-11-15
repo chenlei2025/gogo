@@ -68,6 +68,8 @@ scanner/
 4. Swift 解析 TSV → `memoryIndex` → **立即可搜**
 5. 后台 `ResultStore.replaceIndex` 写入 SQLite，供下次启动
 
+内存索引排序直接原地完成，避免大型目录在排序时同时保留两份完整索引。
+
 关键路径：`path \t name \t ext \t is_dir \t size \t mod_time`
 
 ## 搜索数据流

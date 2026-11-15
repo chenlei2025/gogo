@@ -24,8 +24,9 @@ struct SwiftScanner: Scanning {
     static func buildIndex(root: URL, maxDepth: Int) async throws -> (files: [FileEntry], elapsed: String) {
         let start = Date()
         let worker = Task.detached(priority: .userInitiated) {
-            let raw = try walk(root: root, maxDepth: maxDepth)
-            return try IndexSearch.sortIndex(raw)
+            var files = try walk(root: root, maxDepth: maxDepth)
+            try IndexSearch.sortIndex(&files)
+            return files
         }
         let files = try await withTaskCancellationHandler {
             try await worker.value

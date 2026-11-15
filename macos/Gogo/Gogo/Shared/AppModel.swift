@@ -220,9 +220,10 @@ final class AppModel: ObservableObject {
         let worker = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             if !forceRebuild, try store.indexCount(root: path) > 0 {
-                let loaded = try store.loadIndex(root: path)
+                var loaded = try store.loadIndex(root: path)
                 if !loaded.isEmpty {
-                    return (files: try IndexSearch.sortIndex(loaded), elapsed: "", persist: false)
+                    try IndexSearch.sortIndex(&loaded)
+                    return (files: loaded, elapsed: "", persist: false)
                 }
             }
             #if os(macOS)
@@ -242,8 +243,9 @@ final class AppModel: ObservableObject {
                     outPath: tmp.path
                 )
                 try Task.checkCancellation()
-                let loaded = try IndexTSV.load(from: tmp)
-                return (files: try IndexSearch.sortIndex(loaded), elapsed: built.elapsed, persist: true)
+                var loaded = try IndexTSV.load(from: tmp)
+                try IndexSearch.sortIndex(&loaded)
+                return (files: loaded, elapsed: built.elapsed, persist: true)
             }
             #endif
 
