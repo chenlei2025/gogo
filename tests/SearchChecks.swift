@@ -135,6 +135,8 @@ struct SearchChecks {
                 }
                 let actual = try IndexSearch.sortFiles(files, by: sort, ascending: ascending)
                 precondition(actual == expected)
+                let offsets = try IndexSearch.sortOffsets(files, by: sort, ascending: ascending)
+                precondition(offsets.map { files[$0] } == expected)
             }
         }
         for query in ["report", "", ".txt", "missing"] {
@@ -218,8 +220,11 @@ struct SearchChecks {
         }
         let store = try ResultStore(databaseURL: directory.appendingPathComponent("test.db"))
         let benchmarking = CommandLine.arguments.contains("--index-benchmark")
-        let files = fixture(benchmarking ? 100_000 : 20_000)
-        try store.replaceIndex(root: directory.path, files: files, elapsed: "fixture")
+        let fileCount = benchmarking ? 100_000 : 20_000
+        do {
+            let files = fixture(fileCount)
+            try store.replaceIndex(root: directory.path, files: files, elapsed: "fixture")
+        }
         let start = Date()
         var lastTick = start
         var longestStall: TimeInterval = 0
@@ -228,9 +233,9 @@ struct SearchChecks {
             let now = Date()
             longestStall = max(longestStall, now.timeIntervalSince(lastTick))
             lastTick = now
-            return model.displayedFiles.count == files.count
+            return model.displayedRows.count == fileCount
         }
-        print("Cached \(files.count) rows: \(Int(Date().timeIntervalSince(start) * 1000))ms; main-actor stall: \(Int(longestStall * 1000))ms")
+        print("Cached \(fileCount) rows: \(Int(Date().timeIntervalSince(start) * 1000))ms; main-actor stall: \(Int(longestStall * 1000))ms")
         precondition(longestStall < 0.1, "Index loading must not block the main actor for 100ms")
         if benchmarking { return }
         model.toggleSort(.path)
@@ -238,23 +243,23 @@ struct SearchChecks {
         model.query = "Report19999"
         await model.runSearch()
         try await waitFor("New query did not replace the old sort") {
-            model.displayedFiles.map(\.name) == ["Report19999.txt"]
+            model.displayedRows.count == 1 && model.displayedRows[0].name == "Report19999.txt"
         }
         model.query = "report"
         await model.runSearch()
-        try await waitFor("Keyword results must keep their 2000-row cap") { model.displayedFiles.count == 2000 }
+        try await waitFor("Keyword results must keep their 2000-row cap") { model.displayedRows.count == 2000 }
         model.toggleSort(.date)
         model.toggleSort(.size)
         try await waitFor("Latest sort did not finish") { !model.isSorting }
         guard let result = model.result else { fatalError("Search result missing") }
         let expected = try IndexSearch.sortFiles(result.flatFiles, by: .size, ascending: false)
-        precondition(model.displayedFiles == expected)
+        precondition((0..<model.displayedRows.count).map { model.displayedRows[$0] } == expected)
 
         model.query = ""
         await model.runSearch()
         model.clearCache()
         try await Task.sleep(nanoseconds: 100_000_000)
-        precondition(model.displayedFiles.isEmpty && model.result == nil && model.indexCount == 0,
+        precondition(model.displayedRows.count == 0 && model.result == nil && model.indexCount == 0,
                      "Cancelled work must not restore cleared results")
         precondition(model.errorMessage == nil)
         print("PASS: AppModel cached load, async sorting, rapid searches/sorts and clear-cache invalidation")

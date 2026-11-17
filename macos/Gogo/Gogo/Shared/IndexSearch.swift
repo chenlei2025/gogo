@@ -119,28 +119,38 @@ enum IndexSearch {
 
     static func sortFiles(_ files: [FileEntry], by sort: ResultSort, ascending: Bool) throws -> [FileEntry] {
         var result = files
-        try cancellableSort(&result) { a, b in
-            switch sort {
-            case .size:
-                if a.size != b.size { return ascending ? a.size < b.size : a.size > b.size }
-                return a.path < b.path
-            case .date:
-                if a.modTime != b.modTime { return ascending ? a.modTime < b.modTime : a.modTime > b.modTime }
-                return a.path < b.path
-            case .name:
-                let cmp = a.name.compare(b.name, options: [.caseInsensitive, .numeric])
-                if cmp != .orderedSame {
-                    return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
-                }
-                return a.path < b.path
-            case .path:
-                let ap = a.parentPath
-                let bp = b.parentPath
-                if ap != bp { return ascending ? ap < bp : ap > bp }
-                return a.name < b.name
-            }
-        }
+        try cancellableSort(&result) { precedes($0, $1, by: sort, ascending: ascending) }
         return result
+    }
+
+    static func sortOffsets(_ files: [FileEntry], by sort: ResultSort, ascending: Bool) throws -> [Int] {
+        var offsets = Array(files.indices)
+        try cancellableSort(&offsets) {
+            precedes(files[$0], files[$1], by: sort, ascending: ascending)
+        }
+        return offsets
+    }
+
+    private static func precedes(_ a: FileEntry, _ b: FileEntry, by sort: ResultSort, ascending: Bool) -> Bool {
+        switch sort {
+        case .size:
+            if a.size != b.size { return ascending ? a.size < b.size : a.size > b.size }
+            return a.path < b.path
+        case .date:
+            if a.modTime != b.modTime { return ascending ? a.modTime < b.modTime : a.modTime > b.modTime }
+            return a.path < b.path
+        case .name:
+            let cmp = a.name.compare(b.name, options: [.caseInsensitive, .numeric])
+            if cmp != .orderedSame {
+                return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+            }
+            return a.path < b.path
+        case .path:
+            let ap = a.parentPath
+            let bp = b.parentPath
+            if ap != bp { return ascending ? ap < bp : ap > bp }
+            return a.name < b.name
+        }
     }
 
     private static func cancellableSort<T>(_ values: inout [T], by precedes: (T, T) -> Bool) throws {

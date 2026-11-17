@@ -388,13 +388,14 @@ struct ContentView: View {
 
     private var resultsTable: some View {
         Group {
-            let files = model.displayedFiles
-            if files.isEmpty {
+            let rows = model.displayedRows
+            if rows.count == 0 {
                 emptyPane
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 0) {
-                        ForEach(files.indices.lazy.map { (offset: $0, element: files[$0]) }, id: \.element.id) { index, file in
+                        ForEach(rows.offsets.indices, id: \.self) { index in
+                            let file = rows[index]
                             EverythingRow(
                                 file: file,
                                 dateText: dateText(file),
@@ -467,7 +468,7 @@ struct ContentView: View {
                 Text("正在排序…")
                     .foregroundStyle(.orange)
             } else {
-                let n = model.displayedFiles.count
+                let n = model.displayedRows.count
                 if model.indexCount > 0, n < model.indexCount {
                     Text("显示 \(n) / 索引 \(model.indexCount)")
                         .monospacedDigit()

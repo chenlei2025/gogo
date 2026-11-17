@@ -3,6 +3,14 @@ import SwiftUI
 import AppKit
 #endif
 
+struct DisplayedRows {
+    let files: [FileEntry]
+    let offsets: [Int]
+
+    var count: Int { offsets.count }
+    subscript(row: Int) -> FileEntry { files[offsets[row]] }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var root: URL? {
@@ -39,8 +47,8 @@ final class AppModel: ObservableObject {
     @Published var sort: ResultSort = .name
     @Published var sortAscending = true
     @Published var indexCount = 0
-    /// Sorted rows ready for the table (updated off the main thread).
-    @Published private(set) var displayedFiles: [FileEntry] = []
+    /// Display order references the result array without retaining a sorted copy.
+    @Published private(set) var displayedRows = DisplayedRows(files: [], offsets: [])
     @Published private(set) var isSorting = false
     @Published var filter: SearchFilter = SearchFilter.load() {
         didSet {
@@ -59,7 +67,7 @@ final class AppModel: ObservableObject {
     private let store: ResultStore
     private var searchTask: Task<Void, Never>?
     private var searchWorker: Task<[FileEntry], Error>?
-    private var sortWorker: Task<[FileEntry], Error>?
+    private var sortWorker: Task<DisplayedRows, Error>?
     private var indexWorker: Task<(files: [FileEntry], elapsed: String, persist: Bool), Error>?
     private var persistWorker: Task<Void, Error>?
     private var loadingRootPath: String?
@@ -384,7 +392,7 @@ final class AppModel: ObservableObject {
             indexedRootPath = nil
             indexCount = 0
             result = nil
-            displayedFiles = []
+            displayedRows = DisplayedRows(files: [], offsets: [])
             errorMessage = nil
             statusNote = "数据库已清空"
         } catch {
@@ -442,13 +450,13 @@ final class AppModel: ObservableObject {
         sortWorker?.cancel()
         sortWorker = nil
         guard let files = result?.flatFiles else {
-            displayedFiles = []
+            displayedRows = DisplayedRows(files: [], offsets: [])
             isSorting = false
             return
         }
 
         if files.count < 2 {
-            displayedFiles = files
+            displayedRows = DisplayedRows(files: files, offsets: Array(files.indices))
             isSorting = false
             return
         }
@@ -459,14 +467,15 @@ final class AppModel: ObservableObject {
         isSorting = true
 
         let worker = Task.detached(priority: .userInitiated) {
-            try IndexSearch.sortFiles(files, by: column, ascending: ascending)
+            let offsets = try IndexSearch.sortOffsets(files, by: column, ascending: ascending)
+            return DisplayedRows(files: files, offsets: offsets)
         }
         sortWorker = worker
         Task { [weak self] in
             do {
                 let sorted = try await worker.value
                 guard let self, gen == self.sortGeneration else { return }
-                self.displayedFiles = sorted
+                self.displayedRows = sorted
                 self.isSorting = false
                 self.sortWorker = nil
             } catch is CancellationError {
